@@ -974,10 +974,11 @@ List SLdrfDLNMadditive(SEXP ptr, SEXP ptr_cf, bool verbose = false, bool aic = f
                       Named("weight") = weight, Named("delta") = delta(beta));
 }
 
-// One worker keeps only the linear predictors and full-fit deletion system.
+// Keep the shared predictors and deletion cache in C++.
 struct SLstate {
-  Eigen::MatrixXd X, Xc, H, score, score_fold;
-  Eigen::VectorXd offset, offsetc, beta, weight, mu;
+  Eigen::MatrixXd X, Xc, H, score, score_fold, beta_fold_loo;
+  Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> mu_lto;
+  Eigen::VectorXd offset, offsetc, beta, weight, mu, delta_loo;
   std::vector<Eigen::MatrixXd> Hfold;
   std::vector<std::vector<int>> rows;
   std::vector<int> fold;
@@ -1015,83 +1016,114 @@ struct SLstate {
 };
 
 // [[Rcpp::export]]
-List SLinit(List data, IntegerVector fold, Nullable<List> cache = R_NilValue) {
-  XPtr<SLstate> state(new SLstate(data, fold), true);
-  int n = state->n, q = state->q, K = state->rows.size();
-  List saved;
-  if(cache.isNotNull()) {
-    saved = List(cache.get());
-    state->mu = as<Eigen::VectorXd>(saved["mu"]);
-    state->score_fold = as<Eigen::MatrixXd>(saved["score.fold"]);
-    List Hfold = saved["H.fold"];
-    for(int v = 0; v < K; v++) state->Hfold.push_back(as<Eigen::MatrixXd>(Hfold[v]));
-  } else {
-    state->mu.resize(n);
-    state->score_fold = Eigen::MatrixXd::Zero(q, K);
-    List Hfold(K);
-    if(K) {
-      state->Hfold.assign(K, Eigen::MatrixXd::Zero(q, q));
-      for(int j = 0; j < n; j++) {
-        if(j % 100 == 0) Rcpp::checkUserInterrupt();
-        int v = state->fold[j] - 1;
-        state->Hfold[v] += state->hessian(j);
-        state->score_fold.col(v) += state->score.col(j);
-      }
-      for(int v = 0; v < K; v++) {
-        Rcpp::checkUserInterrupt();
-        Eigen::VectorXd coef = state->beta - (state->H - state->Hfold[v])
-          .completeOrthogonalDecomposition().solve(state->score_fold.col(v));
-        for(int j : state->rows[v]) {
-          state->mu(j) = std::exp(state->X.row(j).dot(coef) + state->offset(j));
-        }
-        Hfold[v] = state->Hfold[v];
-      }
-    } else {
-      for(int j = 0; j < n; j++) {
-        if(j % 100 == 0) Rcpp::checkUserInterrupt();
-        Eigen::VectorXd coef = state->beta - (state->H - state->hessian(j))
-          .completeOrthogonalDecomposition().solve(state->score.col(j));
-        state->mu(j) = std::exp(state->X.row(j).dot(coef) + state->offset(j));
+List SLinit(List data, IntegerVector fold, int nthreads = 1, bool verbose = false) {
+  XPtr<SLstate> ptr(new SLstate(data, fold), true);
+  SLstate& state = *ptr;
+  int n = state.n, q = state.q, K = state.rows.size();
+  state.mu.resize(n);
+  state.delta_loo.resize(n);
+  if(K) {
+    state.beta_fold_loo.resize(q, static_cast<Eigen::Index>(n) * (K - 1));
+    state.score_fold = Eigen::MatrixXd::Zero(q, K);
+    state.Hfold.assign(K, Eigen::MatrixXd::Zero(q, q));
+    for(int j = 0; j < n; j++) {
+      if(j % 100 == 0) Rcpp::checkUserInterrupt();
+      int v = state.fold[j] - 1;
+      state.Hfold[v] += state.hessian(j);
+      state.score_fold.col(v) += state.score.col(j);
+    }
+    for(int v = 0; v < K; v++) {
+      Rcpp::checkUserInterrupt();
+      Eigen::VectorXd coef = state.beta - (state.H - state.Hfold[v])
+        .completeOrthogonalDecomposition().solve(state.score_fold.col(v));
+      for(int j : state.rows[v]) {
+        state.mu(j) = std::exp(state.X.row(j).dot(coef) + state.offset(j));
       }
     }
-    saved = List::create(Named("mu") = state->mu, Named("H.fold") = Hfold,
-                         Named("score.fold") = state->score_fold);
+  } else {
+    state.mu_lto.resize(n, n);
+    state.mu_lto.diagonal().setConstant(NA_REAL);
   }
-  return List::create(Named("ptr") = state, Named("mu") = state->mu,
-                      Named("delta") = state->delta, Named("cache") = saved);
+
+  Rcpp::checkUserInterrupt();
+  #ifdef _OPENMP
+    #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
+  #endif
+  {
+    #ifdef _OPENMP
+      #pragma omp for schedule(static, 1)
+    #endif
+    for(int i = 0; i < n; i++) {
+      Eigen::MatrixXd Hi = state.hessian(i);
+      Eigen::VectorXd coef = state.beta - (state.H - Hi)
+        .completeOrthogonalDecomposition().solve(state.score.col(i));
+      state.delta_loo(i) = state.ratio(coef);
+      if(K) {
+        int own = state.fold[i] - 1;
+        for(int v = 0; v < K; v++) {
+          if(v == own) continue;
+          Eigen::Index column = static_cast<Eigen::Index>(i) * (K - 1) + v - (v > own);
+          state.beta_fold_loo.col(column) = state.beta - (state.H - state.Hfold[v] - Hi)
+            .completeOrthogonalDecomposition().solve(state.score_fold.col(v) + state.score.col(i));
+        }
+      } else {
+        state.mu(i) = std::exp(state.X.row(i).dot(coef) + state.offset(i));
+        for(int j = i + 1; j < n; j++) {
+          coef = state.beta - (state.H - Hi - state.hessian(j))
+            .completeOrthogonalDecomposition().solve(state.score.col(i) + state.score.col(j));
+          state.mu_lto(i, j) = std::exp(state.X.row(j).dot(coef) + state.offset(j));
+          state.mu_lto(j, i) = std::exp(state.X.row(i).dot(coef) + state.offset(i));
+        }
+      }
+      if(verbose && (i + 1) % 100 == 0) {
+        #ifdef _OPENMP
+          #pragma omp critical
+        #endif
+        {
+          std::cout << "Super Learner preparation: " << i + 1 << " / " << n << std::endl;
+        }
+      }
+    }
+  }
+  Rcpp::checkUserInterrupt();
+  if(verbose) Rcpp::Rcout << "Super Learner preparation: " << n << " / " << n << "\n";
+  return List::create(Named("ptr") = ptr, Named("mu") = state.mu,
+                      Named("delta") = state.delta);
 }
 
 // [[Rcpp::export]]
-List SLdelete(SEXP ptr, int i) {
-  XPtr<SLstate> state(ptr);
-  int n = state->n, K = state->rows.size();
+List SLdelete(SEXP ptr, int i, int nthreads = 1) {
+  XPtr<SLstate> state_ptr(ptr);
+  SLstate& state = *state_ptr;
+  int n = state.n, K = state.rows.size();
   i--;
-  Eigen::MatrixXd Hi = state->hessian(i);
-  Eigen::VectorXd coef = state->beta - (state->H - Hi)
-    .completeOrthogonalDecomposition().solve(state->score.col(i));
-  double delta = state->ratio(coef);
   Eigen::VectorXd mu(n - 1);
-  if(K) {
-    for(int v = 0; v < K; v++) {
-      Rcpp::checkUserInterrupt();
-      if(v != state->fold[i] - 1) {
-        coef = state->beta - (state->H - state->Hfold[v] - Hi)
-          .completeOrthogonalDecomposition().solve(state->score_fold.col(v) + state->score.col(i));
-      }
-      for(int j : state->rows[v]) {
-        if(j == i) continue;
-        mu(j - (j > i)) = v == state->fold[i] - 1 ? state->mu(j) :
-          std::exp(state->X.row(j).dot(coef) + state->offset(j));
-      }
-    }
-  } else {
+  if(!K) {
+    mu.head(i) = state.mu_lto.row(i).head(i).transpose();
+    mu.tail(n - i - 1) = state.mu_lto.row(i).tail(n - i - 1).transpose();
+    return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i));
+  }
+
+  int own = state.fold[i] - 1;
+  Rcpp::checkUserInterrupt();
+  #ifdef _OPENMP
+    #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
+  #endif
+  {
+    #ifdef _OPENMP
+      #pragma omp for schedule(static)
+    #endif
     for(int j = 0; j < n; j++) {
-      if(j % 100 == 0) Rcpp::checkUserInterrupt();
       if(j == i) continue;
-      coef = state->beta - (state->H - Hi - state->hessian(j))
-        .completeOrthogonalDecomposition().solve(state->score.col(i) + state->score.col(j));
-      mu(j - (j > i)) = std::exp(state->X.row(j).dot(coef) + state->offset(j));
+      int v = state.fold[j] - 1;
+      if(v == own) {
+        mu(j - (j > i)) = state.mu(j);
+      } else {
+        Eigen::Index column = static_cast<Eigen::Index>(i) * (K - 1) + v - (v > own);
+        mu(j - (j > i)) = std::exp(state.X.row(j).dot(state.beta_fold_loo.col(column)) + state.offset(j));
+      }
     }
   }
-  return List::create(Named("mu") = mu, Named("delta") = delta);
+  Rcpp::checkUserInterrupt();
+  return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i));
 }

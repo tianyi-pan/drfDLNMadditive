@@ -26,16 +26,16 @@ the fitted reference records and model structure.}
 and a coefficient-sample variance instead of reusable SL data.}
 
 \item{nthreads}{Number of OpenMP threads for AIC deletion calculations,
-default \code{1}. SL jackknifing uses \code{SuperLearner(nworkers = ...)}.}
+default \code{1}. SL jackknifing uses \code{SuperLearner(nthreads = ...)}.}
 
 \item{...}{Unused.}
 }
 \value{
 A list for \code{mDLNM::SuperLearner()}, containing outcomes, row IDs,
   dispersion, the full-data mortality ratio, and serializable model data.
-  The \code{estimand} field is \code{"ratio"}. CV predictions and delete-one
-  ratios are calculated on demand by \code{SuperLearner()}; no pairwise
-  prediction matrix is stored.
+  The \code{estimand} field is \code{"ratio"}. \code{SuperLearner()} prepares
+  K-fold coefficient updates or a C++ leave-two-out prediction matrix,
+  together with the delete-one intervention ratios.
   With \code{AIC.only = TRUE}, returns the quantities described in
   \code{mDLNM::AICdata()} instead.
 }

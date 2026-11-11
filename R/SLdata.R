@@ -8,7 +8,7 @@
 #' @param AIC.only Used by \code{mDLNM::AICdata()} to prepare AIC quantities
 #'   and a coefficient-sample variance instead of reusable SL data.
 #' @param nthreads Number of OpenMP threads for AIC deletion calculations,
-#'   default \code{1}. SL jackknifing uses \code{SuperLearner(nworkers = ...)}.
+#'   default \code{1}. SL jackknifing uses \code{SuperLearner(nthreads = ...)}.
 #' @param ... Unused.
 #' @exportS3Method mDLNM::SLdata
 SLdata.drfDLNMadditive_fit <- function(object, dat.c, verbose = FALSE,
