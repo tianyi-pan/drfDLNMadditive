@@ -976,9 +976,10 @@ List SLdrfDLNMadditive(SEXP ptr, SEXP ptr_cf, bool verbose = false, bool aic = f
 
 // Keep the shared predictors and deletion cache in C++.
 struct SLstate {
-  Eigen::MatrixXd X, Xc, H, score, score_fold, beta_fold_loo;
+  Eigen::MatrixXd X, Xc, H, score, score_fold, beta_fold_loo, log_total_loo;
   Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> mu_lto;
   Eigen::VectorXd offset, offsetc, beta, weight, mu, delta_loo;
+  Eigen::Vector2d log_total;
   std::vector<Eigen::MatrixXd> Hfold;
   std::vector<std::vector<int>> rows;
   std::vector<int> fold;
@@ -1006,12 +1007,14 @@ struct SLstate {
     return weight(i) * X.row(i).transpose() * X.row(i);
   }
 
-  double ratio(const Eigen::VectorXd& coef) {
+  double ratio(const Eigen::VectorXd& coef, double& log_observed, double& log_cf) {
     Eigen::VectorXd eta = X * coef + offset;
     Eigen::VectorXd etac = Xc * coef + offsetc;
     double m = eta.maxCoeff(), mc = etac.maxCoeff();
-    return std::exp(mc + std::log((etac.array() - mc).exp().sum()) -
-                    m - std::log((eta.array() - m).exp().sum()));
+    double log_sum = std::log((eta.array() - m).exp().sum());
+    log_observed = m + log_sum;
+    log_cf = mc + std::log((etac.array() - mc).exp().sum());
+    return std::exp(log_cf - m - log_sum);
   }
 };
 
@@ -1022,6 +1025,8 @@ List SLinit(List data, IntegerVector fold, int nthreads = 1, bool verbose = fals
   int n = state.n, q = state.q, K = state.rows.size();
   state.mu.resize(n);
   state.delta_loo.resize(n);
+  state.log_total_loo.resize(n, 2);
+  state.ratio(state.beta, state.log_total(0), state.log_total(1));
   if(K) {
     state.beta_fold_loo.resize(q, static_cast<Eigen::Index>(n) * (K - 1));
     state.score_fold = Eigen::MatrixXd::Zero(q, K);
@@ -1057,7 +1062,7 @@ List SLinit(List data, IntegerVector fold, int nthreads = 1, bool verbose = fals
       Eigen::MatrixXd Hi = state.hessian(i);
       Eigen::VectorXd coef = state.beta - (state.H - Hi)
         .completeOrthogonalDecomposition().solve(state.score.col(i));
-      state.delta_loo(i) = state.ratio(coef);
+      state.delta_loo(i) = state.ratio(coef, state.log_total_loo(i, 0), state.log_total_loo(i, 1));
       if(K) {
         int own = state.fold[i] - 1;
         for(int v = 0; v < K; v++) {
@@ -1088,7 +1093,8 @@ List SLinit(List data, IntegerVector fold, int nthreads = 1, bool verbose = fals
   Rcpp::checkUserInterrupt();
   if(verbose) Rcpp::Rcout << "Super Learner preparation: " << n << " / " << n << "\n";
   return List::create(Named("ptr") = ptr, Named("mu") = state.mu,
-                      Named("delta") = state.delta);
+                      Named("delta") = state.delta,
+                      Named("log.total") = NumericVector::create(state.log_total(0), state.log_total(1)));
 }
 
 // [[Rcpp::export]]
@@ -1101,7 +1107,8 @@ List SLdelete(SEXP ptr, int i, int nthreads = 1) {
   if(!K) {
     mu.head(i) = state.mu_lto.row(i).head(i).transpose();
     mu.tail(n - i - 1) = state.mu_lto.row(i).tail(n - i - 1).transpose();
-    return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i));
+    return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i),
+                        Named("log.total") = NumericVector::create(state.log_total_loo(i, 0), state.log_total_loo(i, 1)));
   }
 
   int own = state.fold[i] - 1;
@@ -1125,5 +1132,6 @@ List SLdelete(SEXP ptr, int i, int nthreads = 1) {
     }
   }
   Rcpp::checkUserInterrupt();
-  return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i));
+  return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i),
+                      Named("log.total") = NumericVector::create(state.log_total_loo(i, 0), state.log_total_loo(i, 1)));
 }
